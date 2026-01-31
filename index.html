@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <!-- Подключаем Telegram и ИИ-библиотеки -->
+    <script src="https://telegram.org"></script>
+    <script src="https://cdn.jsdelivr.net"></script>
+    <script src="https://cdn.jsdelivr.net"></script>
+    
+    <style>
+        body { margin: 0; background: #000; color: white; font-family: 'Segoe UI', Arial, sans-serif; overflow: hidden; user-select: none; -webkit-touch-callout: none; }
+        canvas { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; object-fit: cover; }
+        #ui { position: absolute; bottom: 30px; left: 0; width: 100%; z-index: 100; text-align: center; pointer-events: none; }
+        #start-screen { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.85); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 200; }
+        #start-btn { pointer-events: auto; padding: 20px 50px; font-size: 1.5rem; background: #00d1b2; border: none; border-radius: 50px; color: white; cursor: pointer; transition: 0.3s; box-shadow: 0 0 20px rgba(0,209,178,0.5); }
+        .badge { background: rgba(0,0,0,0.6); padding: 5px 15px; border-radius: 20px; display: inline-block; margin-bottom: 10px; border: 1px solid #444; font-size: 0.9rem; }
+        #ex-name { text-shadow: 2px 2px 4px rgba(0,0,0,0.8); font-size: 2rem; margin: 0; }
+    </style>
+</head>
+<body>
+
+    <div id="start-screen">
+        <div id="calibration-msg" style="margin-bottom:20px; padding: 0 30px; text-align: center;">
+            Установите телефон так, чтобы вас было видно в полный рост
+        </div>
+        <button id="start-btn">ВОЙТИ В ТРЕНИРОВКУ</button>
+    </div>
+
+    <canvas id="output_canvas"></canvas>
+    <video id="input_video" style="display:none" playsinline webkit-playsinline controlsList="nodownload" disablePictureInPicture></video>
+
+    <div id="ui">
+        <div class="badge" id="level-tag">Загрузка данных...</div>
+        <h2 id="ex-name">Ожидание команды...</h2>
+    </div>
+
+<script>
+const tg = window.Telegram.WebApp;
+
+// --- ЗАЩИТА: Доступ только через Telegram ---
+if (!tg.initData) {
+    document.body.innerHTML = "<div style='padding:50px; text-align:center;'><h2>ДОСТУП ЗАПРЕЩЕН</h2><p>Пожалуйста, откройте марафон через бота.</p></div>";
+    throw new Error("Unauthorized");
+}
+tg.expand();
+
+// --- НАСТРОЙКИ УРОВНЕЙ ---
+const params = new URLSearchParams(window.location.search);
+const level = parseInt(params.get('level')) || 1; 
+const mode = params.get('mode') || 'trial'; 
+const tolerances = { 1: 25, 2: 15, 3: 7 }; 
+const myTolerance = tolerances[level];
+const levelNames = ["Новичок", "Средний", "Профи"];
+document.getElementById('level-tag').innerText = `Уровень: ${levelNames[level-1]} | ${mode === 'trial' ? 'ПРОБА' : 'МЕСЯЦ'}`;
+
+// --- СПИСОК УПРАЖНЕНИЙ ---
+let exercises = [
+    { id: 'squat', name: 'Приседания', target: 90 },
+    { id: 'plank', name: 'Планка', target: 180 },
+    { id: 'pushup', name: 'Отжимания', target: 80 }
+];
+if (mode === 'trial') exercises = [exercises[0]]; // В пробе только первое
+
+let currentIdx = 0;
+let isExerciseStarted = false;
+let preparationTimer = 0;
+let timerInterval = null;
+let voicedErrors = {};
+const synth = window.speechSynthesis;
+
+// --- ЗАЩИТА ОТ КОПИРОВАНИЯ ---
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.onkeydown = e => { if (e.keyCode == 123 || (e.ctrlKey && (e.keyCode == 85 || e.keyCode == 83))) return false; };
+
+// --- ЗВУКОВОЙ СИГНАЛ (БИП) ---
+function playBeep(freq, dur) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.connect(g); g.connect(ctx.destination);
+    osc.frequency.value = freq; g.gain.value = 0.1;
+    osc.start(); setTimeout(() => osc.stop(), dur);
+}
+
+// --- ГОЛОСОВАЯ ОЗВУЧКА ---
+function speak(text, key) {
+    if (voicedErrors[key] || synth.speaking) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'ru-RU';
+    u.rate = 1.0;
+    u.onend = () => { if(key) voicedErrors[key] = true; };
+    synth.speak(u);
+}
+
+// --- МАТЕМАТИКА УГЛОВ ---
+function getAngle(p1, p2, p3) {
+    let r = Math.atan2(p3.y - p2.y, p3.x - p2.x) - Math.atan2(p1.y - p2.y, p1.x - p2.x);
+    let a = Math.abs(r * 180 / Math.PI);
+    return a > 180 ? 360 - a : a;
+}
+
+// --- ВОДЯНОЙ ЗНАК (ЗАЩИТА) ---
+function drawWatermark(ctx) {
+    const user = tg.initDataUnsafe.user || { id: '000', first_name: 'Пользователь' };
+    ctx.save();
+    ctx.font = "14px Arial";
+    ctx.fillStyle = "rgba(255,255,255,0.2)";
+    ctx.fillText(`ID: ${user.id} | ${user.first_name}`, 20, 30);
+    ctx.fillText(`МАРАФОН: КОПИРОВАНИЕ ЗАПРЕЩЕНО`, 20, window.innerHeight - 20);
+    ctx.restore();
+}
+
+// --- ПРОВЕРКА ВИДИМОСТИ ---
+function checkVisibility(lm) {
+    const points = [11, 12, 23, 24, 27, 28]; // Плечи, бедра, стопы
+    const visible = points.every(i => lm[i] && lm[i].visibility > 0.5);
+    if (!visible) {
+        document.getElementById('ex-name').innerText = "ВАС НЕ ВИДНО ПОЛНОСТЬЮ";
+        document.getElementById('ex-name').style.color = "yellow";
+        if(timerInterval) { clearInterval(timerInterval); timerInterval = null; preparationTimer = 0; }
+        return false;
+    }
+    return true;
+}
+
+// --- ТАЙМЕР ПОДГОТОВКИ ---
+function startTimer() {
+    if (preparationTimer > 0 || isExerciseStarted) return;
+    preparationTimer = 10;
+    speak("Приготовьтесь, начинаем через десять секунд");
+    timerInterval = setInterval(() => {
+        preparationTimer--;
+        document.getElementById('ex-name').innerText = `ПРИГОТОВЬТЕСЬ: ${preparationTimer}`;
+        document.getElementById('ex-name').style.color = "#00d1b2";
+        if (preparationTimer <= 3 && preparationTimer > 0) playBeep(440, 100);
+        if (preparationTimer <= 0) {
+            clearInterval(timerInterval); timerInterval = null;
+            isExerciseStarted = true; playBeep(880, 300);
+            document.getElementById('ex-name').innerText = exercises[currentIdx].name;
+            document.getElementById('ex-name').style.color = "white";
+            speak("Начинаем!");
+        }
+    }, 1000);
+}
+
+// --- АНАЛИЗ КАДРА ---
+function onResults(res) {
+    const canvasCtx = canvasElement.getContext('2d');
+    canvasElement.width = window.innerWidth;
+    canvasElement.height = window.innerHeight;
+    canvasCtx.save();
+    canvasCtx.clearRect(0,0,innerWidth,innerHeight);
+    canvasCtx.drawImage(res.image, 0, 0, innerWidth, innerHeight);
+    drawWatermark(canvasCtx);
+
+    if (res.poseLandmarks) {
+        const lm = res.poseLandmarks;
+        if (checkVisibility(lm)) {
+            if (!isExerciseStarted) {
+                startTimer();
+            } else {
+                // Логика проверки (пример для приседаний)
+                let color = "#00FF00";
+                const angle = getAngle(lm[24], lm[26], lm[28]); 
+                if (Math.abs(angle - exercises[currentIdx].target) > myTolerance) {
+                    color = "red";
+                    speak("Следите за техникой", "err_" + currentIdx);
+                }
+                drawBone(canvasCtx, lm[24], lm[26], color); // Рисуем бедро-колено
+            }
+        }
+    }
+    canvasCtx.restore();
+}
+
+function drawBone(ctx, p1, p2, color) {
+    ctx.beginPath(); ctx.moveTo(p1.x * innerWidth, p1.y * innerHeight);
+    ctx.lineTo(p2.x * innerWidth, p2.y * innerHeight);
+    ctx.lineWidth = 8; ctx.strokeStyle = color; ctx.stroke();
+}
+
+// --- ГОЛОСОВЫЕ КОМАНДЫ НАСТАВНИКА ---
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (Speech) {
+    const rec = new Speech(); rec.lang = 'ru-RU'; rec.continuous = true;
+    rec.onresult = (e) => {
+        const cmd = e.results[e.results.length-1].transcript.toLowerCase();
+        if (cmd.includes("внимание начали")) { /* Таймер запустится сам при видимости */ }
+        if (cmd.includes("внимание следующее упражнение")) nextEx();
+        if (cmd.includes("внимание закончили")) { isExerciseStarted = false; voicedErrors = {}; }
+    };
+    rec.start(); rec.onend = () => rec.start();
+}
+
+function nextEx() {
+    if (currentIdx < exercises.length - 1) {
+        currentIdx++; isExerciseStarted = false; voicedErrors = {};
+        document.getElementById('ex-name').innerText = exercises[currentIdx].name;
+    } else {
+        tg.sendData(JSON.stringify({status: "finished", mode: mode}));
+        setTimeout(() => tg.close(), 1000);
+    }
+}
+
+// --- ЗАПУСК ---
+const canvasElement = document.getElementById('output_canvas');
+const pose = new Pose({locateFile: (f) => `https://cdn.jsdelivr.net/${f}`});
+pose.onResults(onResults);
+
+document.getElementById('start-btn').onclick = () => {
+    document.getElementById('start-screen').style.display = 'none';
+    const camera = new Camera(document.getElementById('input_video'), {
+        onFrame: async () => { await pose.send({image: document.getElementById('input_video')}); },
+        width: 640, height: 480
+    });
+    camera.start();
+};
+</script>
+</body>
+</html>
